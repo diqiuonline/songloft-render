@@ -16,7 +16,9 @@ mkdir -p /app/data/gmdl
 chmod -R 777 /app/data 2>/dev/null || true
 
 # 2. 启动 go-music-dl 后端（cwd 在 /app/data/gmdl，其 data/ 目录随之落在备份范围内）
-(cd /app/data/gmdl && exec /opt/music-dl/music-dl web --no-browser -p 18080 --base-path /music) &
+touch /tmp/music-dl.log
+tail -n +1 -f /tmp/music-dl.log &
+(cd /app/data/gmdl && exec /opt/music-dl/music-dl web --no-browser -p 18080 --base-path /music) >> /tmp/music-dl.log 2>&1 &
 
 # 3. 启动带头拉流中继 + CDN 搜索桥
 python3 /opt/songloft-hf/fetch_relay.py &

@@ -342,6 +342,98 @@ def resolve_topone(keyword, forced_sources=None, clean_kw=None):
     return payload
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_GMD_COOKIE = {"val": ""}
+_GMD_LOCK = threading.Lock()
+GMD_USER = "gmd_admin"
+GMD_PASS = "GmdBridgeLocal_2026_9xK"
+
+
+def _read_setup_token():
+    try:
+        txt = open("/tmp/music-dl.log", encoding="utf-8", errors="ignore").read()
+        m = re.findall(r"Web setup token:\s*(\S+)", txt)
+        return m[-1] if m else None
+    except Exception:
+        return None
+
+
+def _open_raw(opener, method, url, body=None, headers=None):
+    h = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    try:
+        with opener.open(req, timeout=15) as r:
+            return r.status, dict(r.headers), r.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read().decode("utf-8", "ignore")
+
+
+def _login_gmd(force_setup=False):
+    opener = urllib.request.build_opener(_NoRedirect)
+    base = GMD_BASE  # http://127.0.0.1:18080/music
+
+    def grab_cookie(hdrs):
+        sc = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
+        if sc:
+            _GMD_COOKIE["val"] = sc.split(";")[0]
+
+    if force_setup:
+        tok = _read_setup_token()
+        form = urllib.parse.urlencode({"username": GMD_USER, "password": GMD_PASS, "password_confirm": GMD_PASS, "setup_token": tok or ""}).encode()
+        st, hdrs, _ = _open_raw(opener, "POST", base + "/setup", body=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if st in (200, 302, 303):
+            grab_cookie(hdrs)
+            if _GMD_COOKIE["val"]:
+                return True
+    # 尝试账号密码登录
+    form = urllib.parse.urlencode({"username": GMD_USER, "password": GMD_PASS}).encode()
+    st, hdrs, _ = _open_raw(opener, "POST", base + "/login", body=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    if st in (200, 302, 303):
+        grab_cookie(hdrs)
+        return bool(_GMD_COOKIE["val"])
+    return False
+
+
+def gmd_authed_request(method, sub, body_b=None):
+    with _GMD_LOCK:
+        base = GMD_BASE
+        for attempt in range(3):
+            hdrs = {"Content-Type": "application/json"}
+            if _GMD_COOKIE["val"]:
+                hdrs["Cookie"] = _GMD_COOKIE["val"]
+            req = urllib.request.Request(base + sub, data=body_b, method=method, headers=hdrs)
+            opener = urllib.request.build_opener(_NoRedirect)
+            try:
+                with opener.open(req, timeout=20) as r:
+                    txt = r.read().decode("utf-8", "ignore")
+                    st = r.status
+                    # 若返回的是 HTML 登录页，说明未登录
+                    if st == 200 and "<html" in txt[:200].lower() and "/qr_login" in sub:
+                        raise ValueError("html_auth_page")
+                    return txt, st
+            except urllib.error.HTTPError as e:
+                txt = e.read().decode("utf-8", "ignore")
+                if e.code in (401, 403) or e.code in (302, 303):
+                    pass
+                elif e.code == 404 and "404 page not found" in txt:
+                    return txt, 404
+                else:
+                    return txt, e.code
+            except Exception:
+                pass
+            # 尝试重新登录 / 初始化
+            ok = _login_gmd(force_setup=False)
+            if not ok and attempt >= 1:
+                _login_gmd(force_setup=True)
+        return '{"error":"gmd auth failed"}', 500
+
+
 class Handler(BaseHTTPRequestHandler):
     def _reply(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
