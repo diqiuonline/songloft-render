@@ -467,14 +467,13 @@ class Handler(BaseHTTPRequestHandler):
                     body_b = body_s.encode("utf-8")
                 else:
                     sub, body_b = rest, None
-                target = GMD_BASE + sub
-                req = urllib.request.Request(target, data=body_b, method=method, headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
                 try:
-                    with urllib.request.urlopen(req, timeout=20) as r:
-                        j = json.loads(r.read().decode("utf-8", "ignore"))
-                        self._reply({"code": 0, "data": j}, 200)
-                except urllib.error.HTTPError as e:
-                    self._reply({"code": e.code, "data": {"error": e.read().decode("utf-8", "ignore")[:300]}}, 200)
+                    raw_txt, st_code = gmd_authed_request(method, sub, body_b)
+                    try:
+                        j = json.loads(raw_txt)
+                    except Exception:
+                        j = {"raw": raw_txt[:500]}
+                    self._reply({"code": st_code, "data": j}, 200)
                 except Exception as e:
                     self._reply({"code": 500, "data": {"error": str(e)}}, 200)
                 return
