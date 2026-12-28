@@ -20,8 +20,7 @@ touch /tmp/music-dl.log
 tail -n +1 -f /tmp/music-dl.log &
 (cd /app/data/gmdl && exec /opt/music-dl/music-dl web --no-browser -p 18080 --base-path /music) >> /tmp/music-dl.log 2>&1 &
 
-# 3. 启动带头拉流中继 + CDN 搜索桥
-python3 /opt/songloft-hf/fetch_relay.py &
+# 3. 启动精简 B 站搜索源（音频拉流与转码交由官方链路）
 GMD_BASE="http://127.0.0.1:18080/music" BRIDGE_PORT=18099 python3 /opt/songloft-hf/cdn_bridge.py &
 
 # 4. 启动自动安装/配置插件脚本（幂等 + 登录后自动开对话监听巡检）

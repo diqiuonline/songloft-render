@@ -184,12 +184,21 @@ def apply_miot_config(tok, public_url, cdata=None, force_full=False):
 
 def configure_gmd(tok, public_url):
     try:
+        _, cur = http("/jsplugin/go-music-dl/config", token=tok, timeout=15)
+        cur_cfg = cur if isinstance(cur, dict) else {}
+        if isinstance(cur_cfg.get("config"), dict):
+            cur_cfg = cur_cfg["config"]
+        # 不覆盖用户在设置页选择的音源，仅在缺失时给默认
+        srcs = cur_cfg.get("sources") or ["bilibili"]
         http("/jsplugin/go-music-dl/config", "POST", token=tok, data={
             "baseUrl": "http://127.0.0.1:18080",
             "basePath": "/music",
             "serverHost": public_url or "http://127.0.0.1:58091",
-            "sources": ["kuwo", "migu", "kugou", "netease"],
-            "defaultQuality": "standard",
+            "sources": srcs,
+            "defaultQuality": cur_cfg.get("defaultQuality") or "standard",
+            # 让网页端「账号登录」扫码按钮能正常调用后端（music-dl 开了管理员鉴权）
+            "gmdAuthUser": "gmd_admin",
+            "gmdAuthPass": "GmdBridgeLocal_2026_9xK",
         }, timeout=30)
     except Exception as e:
         log(f"gmd cfg warn: {e}")

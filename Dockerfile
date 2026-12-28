@@ -16,7 +16,7 @@ RUN mkdir -p /opt/music-dl \
 
 COPY miot.jsplugin.zip go-music-dl.jsplugin.zip /opt/plugins/
 
-COPY cdn_bridge.py bootstrap.py backup.py fetch_relay.py /opt/songloft-hf/
+COPY cdn_bridge.py bootstrap.py backup.py /opt/songloft-hf/
 COPY entrypoint.sh /opt/songloft-hf/entrypoint.sh
 RUN chmod +x /opt/songloft-hf/entrypoint.sh /opt/music-dl/music-dl
 
