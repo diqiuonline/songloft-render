@@ -284,18 +284,26 @@ def resolve_topone(keyword, forced_sources=None, clean_kw=None):
         for c in cards:
             src_dist[c["source"]] = src_dist.get(c["source"], 0) + 1
         print(f"[cdn-bridge] raw cards={len(cards)} dist={src_dist} for kw={qword!r} srcs={use_srcs}", flush=True)
-        cards = [c for c in cards if c["source"] in SRC_ORDER]
+        cards = [c for c in cards if c["source"] in SRC_ORDER and c["source"] != "bilibili"]
         cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
-        tried = 0
+        # 按源轮询交错尝试，避免单一源占满重试名额
+        by_src = {}
         for c in cards:
-            if tried >= 8:
+            by_src.setdefault(c["source"], []).append(c)
+        ordered = []
+        max_len = max((len(v) for v in by_src.values()), default=0)
+        src_keys = list(PRIORITY_SOURCES)
+        for idx in range(max_len):
+            for sk in src_keys:
+                if sk in by_src and idx < len(by_src[sk]):
+                    if score_card(by_src[sk][idx], qword) >= 0:
+                        ordered.append(by_src[sk][idx])
+        tried = 0
+        for c in ordered:
+            if tried >= 12:
                 break
-            if score_card(c, keyword) < 0:
-                continue
             tried += 1
             src = c["source"]
-            if src == "bilibili":
-                continue
             try:
                 ins = None
                 for _ in range(2):
@@ -358,6 +366,26 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
             kw = (data.get("keyword") or "").strip()
+            if kw.startswith("__gm__"):
+                # 内部运维透传：__gm__GET:/path 或 __gm__POST:/path:{json}
+                spec = kw[len("__gm__"):]
+                method, rest = spec.split(":", 1)
+                if method == "POST" and "|" in rest:
+                    sub, body_s = rest.split("|", 1)
+                    body_b = body_s.encode("utf-8")
+                else:
+                    sub, body_b = rest, None
+                target = GMD_BASE + sub
+                req = urllib.request.Request(target, data=body_b, method=method, headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        j = json.loads(r.read().decode("utf-8", "ignore"))
+                        self._reply({"code": 0, "data": j}, 200)
+                except urllib.error.HTTPError as e:
+                    self._reply({"code": e.code, "data": {"error": e.read().decode("utf-8", "ignore")[:300]}}, 200)
+                except Exception as e:
+                    self._reply({"code": 500, "data": {"error": str(e)}}, 200)
+                return
             if kw.startswith("__diag__"):
                 t0 = time.time()
                 res = run_diagnostics(kw)
