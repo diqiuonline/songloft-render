@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-Songloft 启动后自动初始化脚本（幂等，可重复运行）：
-1. 等待本地 Songloft 就绪并登录；
-2. 安装并启用内置的 MIoT 与 GoMusicDL 插件（缺失才上传，非 active 则 enable）；
-3. 开启侧边/底部 Tab 菜单；
-4. 配置 GoMusicDL 指向同容器 music-dl 后端；
-5. 配置 MIoT：公网 server_host、外部源指向 cdn_bridge.py、免入库直推、线上优先、语音口令与对话监听开启。
-仅依赖 Python 3 标准库。
+Songloft 自动初始化与配置守护脚本（幂等、常驻、永不退出）：
+- 自动安装并启用 MIoT 与 GoMusicDL 插件；
+- 开启菜单 Tab；
+- 持久保证 MIoT 使用纯 B 站桥接源（127.0.0.1:18099/topone）、server_host 指向公网地址、外部源超时 60s；
+- 自动维护 /proxy 私网白名单允许 127.0.0.1（供内部拉流中继被转码器读取）；
+- 米家账号登录后自动开启语音口令与对话监听。
 """
 import json
 import os
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -28,7 +26,7 @@ def log(msg):
     print(f"[bootstrap] {msg}", flush=True)
 
 
-def http(path, method="GET", data=None, token=None, raw=None, ctype=None, timeout=90):
+def http(path, method="GET", data=None, token=None, raw=None, ctype=None, timeout=60):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -48,20 +46,18 @@ def http(path, method="GET", data=None, token=None, raw=None, ctype=None, timeou
 
 
 def login():
-    # 优先尝试缓存 token 是否仍有效
     if os.path.exists(TOKEN_CACHE_FILE):
         try:
             cached = open(TOKEN_CACHE_FILE).read().strip()
             if cached:
                 s, _ = http("/jsplugins", token=cached, timeout=10)
                 if s == 200:
-                    log("using cached admin token")
                     return cached
         except Exception:
             pass
     s, d = http("/auth/login", "POST", {"username": ADMIN_USER, "password": ADMIN_PASS})
     if s != 200 or not isinstance(d, dict) or "access_token" not in d:
-        raise RuntimeError(f"login failed: {s} {str(d)[:200]}")
+        raise RuntimeError(f"login failed: {s}")
     tok = d["access_token"]
     try:
         open(TOKEN_CACHE_FILE, "w").write(tok)
@@ -80,34 +76,28 @@ def multipart(field, filename, content):
 
 
 def ensure_plugins(tok):
-    s, d = http("/jsplugins", token=tok)
+    _, d = http("/jsplugins", token=tok)
     plugins = (d or {}).get("plugins", []) if isinstance(d, dict) else []
     by_entry = {p.get("entry_path"): p for p in plugins}
-
-    wanted = [("miot.jsplugin.zip", "miot"), ("go-music-dl.jsplugin.zip", "go-music-dl")]
-    for fname, entry in wanted:
+    for fname, entry in [("miot.jsplugin.zip", "miot"), ("go-music-dl.jsplugin.zip", "go-music-dl")]:
         fpath = os.path.join(PLUGIN_DIR, fname)
         if entry not in by_entry and os.path.exists(fpath):
             body, ct = multipart("file", fname, open(fpath, "rb").read())
-            s, d = http("/jsplugins/upload", "POST", token=tok, raw=body, ctype=ct, timeout=180)
-            log(f"uploaded {entry}: status={s} {str(d)[:200]}")
-        # re-list to get latest id & status
+            http("/jsplugins/upload", "POST", token=tok, raw=body, ctype=ct, timeout=120)
+            log(f"uploaded plugin {entry}")
         _, d = http("/jsplugins", token=tok)
         plugins = (d or {}).get("plugins", []) if isinstance(d, dict) else []
-        by_entry = {p.get("entry_path"): p for p in plugins}
-        p = by_entry.get(entry)
+        p = next((x for x in plugins if x.get("entry_path") == entry), None)
         if p and p.get("status") != "active":
-            s, d = http(f"/jsplugins/{p['id']}/enable", "POST", token=tok, data={}, timeout=90)
-            log(f"enabled {entry} (id={p['id']}): {s}")
-
-    # 再拉一次最新列表用于配置 tab
+            http(f"/jsplugins/{p['id']}/enable", "POST", token=tok, data={}, timeout=60)
+            log(f"enabled plugin {entry}")
     _, d = http("/jsplugins", token=tok)
     plugins = (d or {}).get("plugins", []) if isinstance(d, dict) else []
     return {p.get("entry_path"): p for p in plugins if p.get("status") == "active"}
 
 
 def ensure_tabs(tok, active_map):
-    s, cur = http("/settings/tab-config", token=tok)
+    _, cur = http("/settings/tab-config", token=tok)
     if not isinstance(cur, dict):
         cur = {}
     tabs = cur.get("plugin_tabs") or []
@@ -117,153 +107,125 @@ def ensure_tabs(tok, active_map):
         if p and entry not in seen:
             tabs.append({"plugin_id": p["id"], "entry_path": entry, "name": p.get("name", entry)})
             seen.add(entry)
-    order = cur.get("navigation_order") or []
-    for item in ["home", "library", "plugin:miot", "plugin:go-music-dl"]:
-        if item not in order:
-            order.append(item)
-    # 保证 miot 和 go-music-dl 排在前排
     preferred = ["home", "library", "plugin:miot", "plugin:go-music-dl"]
-    order = preferred + [o for o in order if o not in preferred]
-    payload = {
+    order = preferred + [o for o in (cur.get("navigation_order") or []) if o not in preferred]
+    http("/settings/tab-config", "PUT", token=tok, data={
         "show_home": cur.get("show_home", True),
         "show_library": True,
         "show_playlists": cur.get("show_playlists", True),
         "plugin_tabs": tabs,
         "navigation_order": order,
-    }
-    s, d = http("/settings/tab-config", "PUT", token=tok, data=payload)
-    log(f"tab-config updated: {s}")
-
-
-def configure_plugins(tok, public_url):
-    try:/n        s_wl, _ = http("/settings/proxy-private-allowlist", "PUT", token=tok, data={"allowlist": ["127.0.0.1", "localhost"]})
-        log(f"proxy-private-allowlist set: {s_wl}")
-    except Exception as e:/n        log(f"proxy-private-allowlist err: {e}")
-    # 1. GoMusicDL 插件（网页端在线曲库浏览用）
-    s, d = http("/jsplugin/go-music-dl/config", "POST", token=tok, data={
-        "baseUrl": "http://127.0.0.1:18080",
-        "basePath": "/music",
-        "serverHost": public_url or "http://127.0.0.1:58091",
-        "sources": ["kuwo", "migu", "kugou", "netease", "qq", "qianqian"],
-        "defaultQuality": "standard",
     })
-    log(f"gmd config: {s}")
 
-    # 2. MIoT 智能音箱插件
-    src = [{
+
+def desired_source():
+    return [{
         "id": "cdn-bridge",
-        "name": "在线直链",
+        "name": "B站音源",
         "url": "http://127.0.0.1:18099/topone",
         "token": "",
         "enabled": True,
     }]
-    # 读现有配置避免覆盖用户手动加的其他源
-    try:
+
+
+def apply_miot_config(tok, public_url, cdata=None, force_full=False):
+    if cdata is None:
         _, cur = http("/jsplugin/miot/config", token=tok)
         cdata = (cur or {}).get("data", {}) if isinstance(cur, dict) else {}
-        existing = [s0 for s0 in (cdata.get("external_search_sources") or []) if s0.get("id") != "cdn-bridge"]
-        sources = src + existing
-    except Exception:
-        sources = src
 
-    miot_payload = {
-        "external_search_enabled": True,
-        "external_search_sources": sources,
-        "external_search_timeout": 25,
-        "external_search_no_import": True,
-        "search_priority": "external_first",
-        "voice_command_enabled": True,
-        "conversation_monitor_enabled": True,
-        "force_mp3": False,
-        "volume_normalize": False,
-    }
-    if public_url:
-        miot_payload["server_host"] = public_url
+    payload = {}
+    if force_full or not any("18099" in str(s.get("url", "")) for s in (cdata.get("external_search_sources") or [])):
+        payload["external_search_sources"] = desired_source()
+        payload["external_search_enabled"] = True
+        payload["external_search_no_import"] = True
+        payload["search_priority"] = "external_first"
+    if cdata.get("external_search_timeout") != 60:
+        payload["external_search_timeout"] = 60
+    if public_url and cdata.get("server_host") != public_url:
+        payload["server_host"] = public_url
+    if force_full:
+        payload["force_mp3"] = False
+        payload["volume_normalize"] = False
+        payload["voice_command_enabled"] = True
 
-    # 只有已登录米家账号时才自动开启对话监听（未登录开监听会空转报错日志）
+    # 检查是否已有米家登录账号
+    has_acc = False
     try:
-        s, acc = http("/jsplugin/miot/accounts", token=tok)
-        acc_list = []
-        if isinstance(acc, dict):
-            acc_list = acc.get("data") or acc.get("accounts") or []
-        elif isinstance(acc, list):
-            acc_list = acc
-        if not acc_list:
-            log("no xiaomi account logged in yet -> keep conversation_monitor disabled until login")
-            miot_payload["conversation_monitor_enabled"] = False
-            miot_payload["voice_command_enabled"] = True
+        _, acc = http("/jsplugin/miot/accounts", token=tok, timeout=15)
+        acc_list = (acc.get("data") or acc.get("accounts") or []) if isinstance(acc, dict) else (acc if isinstance(acc, list) else [])
+        has_acc = bool(acc_list)
     except Exception:
-        pass
+        has_acc = False
 
-    s, d = http("/jsplugin/miot/config", "POST", token=tok, data=miot_payload)
-    log(f"miot config: {s} {str(d)[:200]}")
+    if has_acc and not cdata.get("conversation_monitor_enabled"):
+        payload["conversation_monitor_enabled"] = True
+    if force_full and not has_acc:
+        payload["conversation_monitor_enabled"] = False
+
+    if payload:
+        s, _ = http("/jsplugin/miot/config", "POST", token=tok, data=payload)
+        log(f"miot config patched ({list(payload.keys())}): {s}")
+
+    # 白名单（私网只允许 127.0.0.1）
+    try:
+        _, wl = http("/settings/proxy-private-allowlist", token=tok)
+        entries = (wl or {}).get("allowlist", []) if isinstance(wl, dict) else []
+        if "127.0.0.1" not in entries:
+            http("/settings/proxy-private-allowlist", "PUT", token=tok, data={"allowlist": ["127.0.0.1"]})
+    except Exception as e:
+        log(f"allowlist warn: {e}")
+
+
+def configure_gmd(tok, public_url):
+    try:
+        http("/jsplugin/go-music-dl/config", "POST", token=tok, data={
+            "baseUrl": "http://127.0.0.1:18080",
+            "basePath": "/music",
+            "serverHost": public_url or "http://127.0.0.1:58091",
+            "sources": ["kuwo", "migu", "kugou", "netease"],
+            "defaultQuality": "standard",
+        }, timeout=30)
+    except Exception as e:
+        log(f"gmd cfg warn: {e}")
 
 
 def main():
-    # 守护循环：首次初始化完成后，之后每 60 秒巡检一次 server_host 是否仍正确（用户扫码登录米家后自动开启对话监听）
-    public_url = PUBLIC_URL or f"https://{os.environ.get('SPACE_ID', '').lower()}.hf.space"
-    if public_url == "https://.hf.space":
-        public_url = ""
-    if public_url:
-        log(f"public_url = {public_url}")
-
+    public_url = PUBLIC_URL.rstrip("/") if PUBLIC_URL else ""
     tok = None
-    inited = False
-    attempt = 0
-    while True:
-        attempt += 1
-        if tok is None:
-            try:
-                tok = login()
-                log("admin login succeeded")
-            except Exception as e:
-                if attempt % 5 == 1:
-                    log(f"waiting for songloft login... ({str(e)[:120]})")
-                time.sleep(10)
-                continue
-        if not inited:
-            try:
-                active = ensure_plugins(tok)
-                ensure_tabs(tok, active)
-                configure_plugins(tok, public_url)
-                inited = True
-                log("initial bootstrap completed")
-            except Exception as e:
-                log(f"bootstrap init error (will retry): {e}")
-                tok = None
-                time.sleep(15)
-                continue
-        break
-
-    # 后台轻量巡检：检测到账号已登录但对话监听未开时自动开启
-    while True:
-        time.sleep(60)
+    while tok is None:
         try:
-            try:
-                _, d = http("/jsplugins", token=tok, timeout=10)
-            except Exception:
-                tok = login()
-                continue
-            try:
-                _, acc = http("/jsplugin/miot/accounts", token=tok, timeout=15)
-                acc_list = (acc.get("data") or acc.get("accounts") or []) if isinstance(acc, dict) else (acc if isinstance(acc, list) else [])
-            except Exception:
-                acc_list = []
-            if acc_list:
-                _, cur = http("/jsplugin/miot/config", token=tok, timeout=15)
-                cdata = (cur or {}).get("data", {}) if isinstance(cur, dict) else {}
-                try:/n                    http("/settings/proxy-private-allowlist", "PUT", token=tok, data={"allowlist": ["127.0.0.1", "localhost"]}, timeout=10)
-                except Exception:/n                    pass
-                patch = {}
-                if not cdata.get("conversation_monitor_enabled"):
-                    patch["conversation_monitor_enabled"] = True
-                if public_url and cdata.get("server_host") != public_url:
-                    patch["server_host"] = public_url
-                if patch:
-                    s, _ = http("/jsplugin/miot/config", "POST", token=tok, data=patch)
-                    log(f"watchdog patch {list(patch.keys())}: {s}")
+            tok = login()
+            log("admin login ok")
         except Exception as e:
-            log(f"watchdog err: {e}")
+            log(f"waiting login... ({str(e)[:80]})")
+            time.sleep(10)
+
+    while True:
+        try:
+            active = ensure_plugins(tok)
+            ensure_tabs(tok, active)
+            apply_miot_config(tok, public_url, force_full=True)
+            configure_gmd(tok, public_url)
+            log("initial bootstrap completed")
+            break
+        except Exception as e:
+            log(f"init retry due to: {str(e)[:120]}")
+            try:
+                tok = login()
+            except Exception:
+                tok = None
+            time.sleep(15)
+
+    while True:
+        time.sleep(45)
+        try:
+            if tok is None:
+                tok = login()
+            http("/jsplugins", token=tok, timeout=10)
+            apply_miot_config(tok, public_url, force_full=False)
+        except Exception as e:
+            log(f"watchdog retry: {str(e)[:100]}")
+            tok = None
 
 
 if __name__ == "__main__":
