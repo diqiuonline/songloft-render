@@ -34,7 +34,7 @@ def _api():
 
 
 def safe_extract(tar, dest):
-    allowed_prefixes = ("songloft.db", "jsplugins/", ".admin_token", "gmdl/data/settings.db", "gmdl/data/cookies.json")
+    allowed_prefixes = ("songloft.db", "jsplugins/", "jsplugins_data/", ".admin_token", "gmdl/data/settings.db", "gmdl/data/cookies.json")
     for m in tar.getmembers():
         name = m.name
         norm = os.path.normpath(name)
@@ -82,6 +82,11 @@ def build_archive(workdir):
     js_src = os.path.join(DATA_DIR, "jsplugins")
     if os.path.isdir(js_src):
         shutil.copytree(js_src, os.path.join(workdir, "jsplugins"), ignore=shutil.ignore_patterns("*.log", "node_modules"), dirs_exist_ok=True)
+
+    # 插件持久化存储（MIoT 的登录态/配置、GoMusicDL 配置都在这里）
+    jsdata_src = os.path.join(DATA_DIR, "jsplugins_data")
+    if os.path.isdir(jsdata_src):
+        shutil.copytree(jsdata_src, os.path.join(workdir, "jsplugins_data"), ignore=shutil.ignore_patterns("*.log"), dirs_exist_ok=True)
 
     for rel in ("gmdl/data/settings.db", "gmdl/data/cookies.json", ".admin_token"):
         s = os.path.join(DATA_DIR, rel)
