@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 GMD_BASE = os.environ.get("GMD_BASE", "http://127.0.0.1:18080/music").rstrip("/")
 PORT = int(os.environ.get("BRIDGE_PORT", "18099"))
 
-ALL_SOURCES = ["kuwo", "migu", "kugou", "netease", "qianqian", "qq", "soda"]
+ALL_SOURCES = ["bilibili", "kuwo", "migu", "kugou", "netease", "qianqian", "qq", "soda"]
 PRIORITY_SOURCES = [s.strip() for s in os.environ.get("BRIDGE_SOURCES", "kuwo,migu,kugou,soda,qianqian,qq").split(",") if s.strip()]
 SRC_ORDER = {s: i for i, s in enumerate(PRIORITY_SOURCES)}
 
@@ -210,8 +210,9 @@ def resolve_topone(keyword):
             u = ins.get("url")
             if not u or not u.startswith(("http://", "https://")):
                 continue
-            kind, ct, dt = probe_audio(u, timeout=3)
-            if kind == "mp3":
+            kind, ct, dt = probe_audio(u, timeout=4)
+            # bridge 只确认链接能拉到非 HTML 流，具体直推/代理/转码交由 MIoT 自带的 resolveDirectPushUrl 处理
+            if kind is not None:
                 result = {
                     "title": c["name"],
                     "artist": c["artist"],
