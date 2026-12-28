@@ -205,25 +205,32 @@ def main():
         log(f"public_url = {public_url}")
 
     tok = None
-    for attempt in range(60):
-        try:
-            tok = login()
-            break
-        except Exception as e:
-            if attempt % 5 == 0:
-                log(f"waiting for songloft... ({e})")
-            time.sleep(3)
-    if not tok:
-        log("FATAL: songloft not ready after 180s")
-        return
-
-    try:
-        active = ensure_plugins(tok)
-        ensure_tabs(tok, active)
-        configure_plugins(tok, public_url)
-        log("initial bootstrap completed")
-    except Exception as e:
-        log(f"bootstrap error: {e}")
+    inited = False
+    attempt = 0
+    while True:
+        attempt += 1
+        if tok is None:
+            try:
+                tok = login()
+                log("admin login succeeded")
+            except Exception as e:
+                if attempt % 5 == 1:
+                    log(f"waiting for songloft login... ({str(e)[:120]})")
+                time.sleep(10)
+                continue
+        if not inited:
+            try:
+                active = ensure_plugins(tok)
+                ensure_tabs(tok, active)
+                configure_plugins(tok, public_url)
+                inited = True
+                log("initial bootstrap completed")
+            except Exception as e:
+                log(f"bootstrap init error (will retry): {e}")
+                tok = None
+                time.sleep(15)
+                continue
+        break
 
     # 后台轻量巡检：检测到账号已登录但对话监听未开时自动开启
     while True:
