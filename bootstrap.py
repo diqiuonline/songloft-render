@@ -7,8 +7,11 @@ Songloft 自动初始化与配置守护脚本（幂等、常驻、永不退出�
 - 自动维护 /proxy 私网白名单允许 127.0.0.1（供内部拉流中继被转码器读取）；
 - 米家账号登录后自动开启语音口令与对话监听。
 """
+import datetime
 import json
 import os
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -147,6 +150,9 @@ def apply_miot_config(tok, public_url, cdata=None, force_full=False):
         payload["force_mp3"] = False
         payload["volume_normalize"] = False
         payload["voice_command_enabled"] = True
+    if not cdata.get("debug_log_enabled"):
+        # 对话轮询日志是监控看门狗判断监听是否存活的依据，必须保持开启
+        payload["debug_log_enabled"] = True
 
     # 检查是否已有米家登录账号
     has_acc = False
@@ -189,6 +195,61 @@ def configure_gmd(tok, public_url):
         log(f"gmd cfg warn: {e}")
 
 
+RENDER_LOGS_URL = "https://api.render.com/v1/logs?ownerId={owner}&resource={sid}&direction=backward&limit=500"
+
+
+def _poll_log_age(logs):
+    """最近一条对话轮询日志距今秒数；窗口内没有返回 None。"""
+    now = time.time()
+    for l in logs:
+        m = l.get("message", "") if isinstance(l, dict) else ""
+        if "getLatestAskFromXiaoai status=200" in m or "getLatestAskFromXiaoai deviceId=" in m:
+            mt = re.search(r"time=(\S+)", m)
+            if not mt:
+                return 0.0
+            try:
+                return now - datetime.datetime.fromisoformat(mt.group(1)).timestamp()
+            except Exception:
+                return 0.0
+    return None
+
+
+def monitor_watchdog():
+    """对话监听看门狗：插件 JS 运行时被中断后轮询会静默停止（is_running 仍为 true），
+    通过 Render 日志判断最近是否还有轮询记录，超过 180s 没动静就重启监听。"""
+    api_key = os.environ.get("RENDER_API_KEY", "").strip()
+    owner = os.environ.get("RENDER_OWNER_ID", "").strip()
+    sid = os.environ.get("RENDER_SERVICE_ID", "").strip()
+    if not (api_key and owner and sid):
+        log("monitor watchdog disabled: RENDER_* env not set")
+        return
+    log("monitor watchdog started")
+    while True:
+        time.sleep(120)
+        try:
+            tok = login()
+            _, cur = http("/jsplugin/miot/config", token=tok, timeout=20)
+            cd = (cur or {}).get("data", {}) if isinstance(cur, dict) else {}
+            if not cd.get("conversation_monitor_enabled") or not cd.get("voice_command_enabled"):
+                continue
+            req = urllib.request.Request(
+                RENDER_LOGS_URL.format(owner=owner, sid=sid),
+                headers={"Authorization": "Bearer " + api_key, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=25) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            age = _poll_log_age(d.get("logs", []))
+            if age is not None and age < 180:
+                continue
+            log(f"monitor watchdog: poll stale (age={age}) -> restarting conversation monitor")
+            http("/jsplugin/miot/config", "POST", token=tok, data={"conversation_monitor_enabled": False})
+            time.sleep(2)
+            http("/jsplugin/miot/config", "POST", token=tok, data={"conversation_monitor_enabled": True})
+            log("monitor watchdog: conversation monitor restarted")
+        except Exception as e:
+            log(f"monitor watchdog err: {str(e)[:120]}")
+
+
 def main():
     public_url = PUBLIC_URL.rstrip("/") if PUBLIC_URL else ""
     tok = None
@@ -215,6 +276,8 @@ def main():
             except Exception:
                 tok = None
             time.sleep(15)
+
+    threading.Thread(target=monitor_watchdog, daemon=True).start()
 
     while True:
         time.sleep(45)
