@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """
 CDN 直链搜索桥：供 Songloft MIoT 插件的 external_search_sources (topone 契约) 调用。
-原理：
-1. 调本机 music-dl 后端搜索（HTML 卡片解析）；
-2. 按「歌名/歌手匹配度 + 源优先级」排序候选；
-3. 调 music-dl /inspect 解析出真实 CDN 直链（带服务端可用性预检）；
-4. 再做一次「无任何自定义头」的裸拉自检（排除试听片段 preview_only / HTML 防盗链页）；
-5. 把真实 CDN 直链直接返回给 MIoT，由小爱音箱在国内直连 CDN 播放（不经过 HF 中转音频）。
-仅依赖 Python 3 标准库。
+核心保证：推给小爱音箱的 URL 必须是「真 MP3」（文件头 ID3 或 MPEG 帧同步，非 OGG/HTML/片段）且无需防盗链头裸拉可下。
+特殊诊断口令：keyword 以 __diag__ 开头时返回各音源在当前机房的真实搜索/解析/文件头测试报告。
 """
 import html
 import json
@@ -22,13 +17,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GMD_BASE = os.environ.get("GMD_BASE", "http://127.0.0.1:18080/music").rstrip("/")
 PORT = int(os.environ.get("BRIDGE_PORT", "18099"))
-# kuwo / migu 原唱命中率与直链质量实测最好，kugou / netease / qianqian / qq 依次备选
-SEARCH_SOURCES = ["kuwo", "migu", "kugou", "netease", "qianqian"]
-SRC_ORDER = {"kuwo": 0, "migu": 1, "kugou": 2, "qianqian": 3, "netease": 4}
+
+ALL_SOURCES = ["kuwo", "migu", "kugou", "netease", "qianqian", "qq", "soda"]
+PRIORITY_SOURCES = [s.strip() for s in os.environ.get("BRIDGE_SOURCES", "kuwo,migu,kugou,soda,qianqian,qq").split(",") if s.strip()]
+SRC_ORDER = {s: i for i, s in enumerate(PRIORITY_SOURCES)}
 
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
-CACHE_TTL = 1800  # 30 min
+CACHE_TTL = 1800
 
 
 def _attr(attrs, key):
@@ -38,9 +34,9 @@ def _attr(attrs, key):
     return html.unescape(m.group(1)) if m else ""
 
 
-def search_cards(keyword, timeout=20):
+def search_cards(keyword, sources, timeout=15):
     qs = ["q=" + urllib.parse.quote(keyword), "type=song", "page=1", "page_size=50"]
-    qs += ["sources=" + urllib.parse.quote(s) for s in SEARCH_SOURCES]
+    qs += ["sources=" + urllib.parse.quote(s) for s in sources]
     url = f"{GMD_BASE}/search?" + "&".join(qs)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -63,14 +59,9 @@ def search_cards(keyword, timeout=20):
         except Exception:
             dur = 0
         cards.append({
-            "id": cid,
-            "source": _attr(a, "source"),
-            "name": _attr(a, "name"),
-            "artist": _attr(a, "artist"),
-            "album": _attr(a, "album"),
-            "cover": _attr(a, "cover"),
-            "duration": dur,
-            "extra": ex,
+            "id": cid, "source": _attr(a, "source"), "name": _attr(a, "name"),
+            "artist": _attr(a, "artist"), "album": _attr(a, "album"),
+            "cover": _attr(a, "cover"), "duration": dur, "extra": ex,
         })
     return cards
 
@@ -86,10 +77,8 @@ def score_card(card, keyword):
     artist_n = _norm(card["artist"])
 
     score = 0
-    # 歌手匹配是区分「原唱」和「翻唱」的核心信号
     if artist_n and artist_n in kw_norm:
         score += 100
-    # 歌名匹配
     matched_name_part = False
     for p in parts:
         if not p:
@@ -101,27 +90,24 @@ def score_card(card, keyword):
             score = max(score, 50) + 60
             matched_name_part = True
     if not matched_name_part:
-        # 搜索词里的某个片段出现在歌名里（例如用户说"周杰伦晴天"粘连）
         if len(kw_norm) >= 2 and kw_norm in name_n:
             score += 50
             matched_name_part = True
         else:
             score -= 40
 
-    # 源优先级微调
     score += (10 - SRC_ORDER.get(card["source"], 9))
 
-    # 软性降权非标准录音室版本
     low_name = card["name"].lower()
     for bad in ("live", "伴奏", "翻唱", "dj版", "加速", "降调", "铃声"):
         if bad in low_name:
             score -= 20
-    if card["duration"] and card["duration"] < 50:
-        score -= 50
+    if card["duration"] and card["duration"] < 120:
+        score -= 60
     return score
 
 
-def inspect_url(song, timeout=10):
+def inspect_url(song, timeout=8):
     ex = urllib.parse.quote(json.dumps(song["extra"], ensure_ascii=False))
     u = (
         f"{GMD_BASE}/inspect?id={urllib.parse.quote(str(song['id']))}"
@@ -133,20 +119,67 @@ def inspect_url(song, timeout=10):
         return json.loads(r.read().decode("utf-8", "ignore"))
 
 
-def bare_pull_ok(url, timeout=5):
-    """模拟音箱裸拉：不带 Referer、不带自定义 UA，只取前 16KB 验证是音频流。"""
+def probe_audio(url, timeout=5):
+    """裸拉测试并识别音频格式魔数。返回 (kind, content_type, secs)；kind 为 None 表示不可拉或非音频。"""
+    t0 = time.time()
     try:
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             chunk = r.read(16384)
-            if len(chunk) < 1024:
-                return False
+            ct = r.headers.get("Content-Type", "")
+            dt = round(time.time() - t0, 2)
+            if len(chunk) < 512:
+                return None, ct, dt
             head = chunk.lstrip()[:32].lower()
             if head.startswith(b"<") or b"<html" in head or b"<!doctype" in head:
-                return False
-            return True
-    except Exception:
-        return False
+                return None, ct, dt
+            if chunk[:3] == b"ID3" or (len(chunk) > 1 and chunk[0] == 0xFF and (chunk[1] & 0xE0) == 0xE0):
+                return "mp3", ct, dt
+            if chunk[:4] == b"OggS":
+                return "ogg", ct, dt
+            if chunk[4:8] == b"ftyp":
+                return "m4a", ct, dt
+            return "other", ct, dt
+    except Exception as e:
+        return None, str(e)[:80], round(time.time() - t0, 2)
+
+
+def run_diagnostics(keyword):
+    kw = keyword[len("__diag__"):].strip() or "晴天 周杰伦"
+    report = []
+    for src in ALL_SOURCES:
+        entry = {"source": src}
+        t0 = time.time()
+        try:
+            cards = search_cards(kw, [src], timeout=12)
+            entry["search_secs"] = round(time.time() - t0, 2)
+            entry["count"] = len(cards)
+            entry["top"] = [{"name": c["name"], "artist": c["artist"], "dur": c["duration"]} for c in cards[:4]]
+        except Exception as e:
+            entry["search_err"] = str(e)[:100]
+            entry["search_secs"] = round(time.time() - t0, 2)
+            report.append(entry)
+            continue
+        probes = []
+        for c in cards[:2]:
+            p = {"name": c["name"], "artist": c["artist"], "dur": c["duration"]}
+            try:
+                ins = inspect_url(c, timeout=8)
+                p["inspect_valid"] = ins.get("valid")
+                p["preview"] = ins.get("preview_only")
+                u = ins.get("url")
+                if u and ins.get("valid"):
+                    p["url_head"] = u[:90]
+                    kind, ct, dt = probe_audio(u, timeout=6)
+                    p["kind"] = kind
+                    p["ct"] = ct
+                    p["pull_secs"] = dt
+            except Exception as e:
+                p["inspect_err"] = str(e)[:80]
+            probes.append(p)
+        entry["probes"] = probes
+        report.append(entry)
+    return {"code": 0, "msg": "diag", "data": report}
 
 
 def resolve_topone(keyword):
@@ -158,19 +191,18 @@ def resolve_topone(keyword):
 
     result = None
     try:
-        cards = search_cards(keyword, timeout=18)
+        cards = search_cards(keyword, PRIORITY_SOURCES, timeout=20)
         cards = [c for c in cards if c["source"] in SRC_ORDER]
         cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
         tried = 0
         for c in cards:
             if tried >= 6:
                 break
-            # 歌名完全跑偏的不浪费请求
-            if score_card(c, keyword) < 10:
+            if score_card(c, keyword) < 0:
                 continue
             tried += 1
             try:
-                ins = inspect_url(c, timeout=8)
+                ins = inspect_url(c, timeout=7)
             except Exception:
                 continue
             if not ins.get("valid") or ins.get("preview_only"):
@@ -178,7 +210,8 @@ def resolve_topone(keyword):
             u = ins.get("url")
             if not u or not u.startswith(("http://", "https://")):
                 continue
-            if bare_pull_ok(u, timeout=5):
+            kind, ct, dt = probe_audio(u, timeout=5)
+            if kind == "mp3":
                 result = {
                     "title": c["name"],
                     "artist": c["artist"],
@@ -187,7 +220,10 @@ def resolve_topone(keyword):
                     "cover_url": c["cover"] or None,
                     "url": u,
                 }
+                print(f"[cdn-bridge] selected src={c['source']} kind={kind} ct={ct} pull={dt}s", flush=True)
                 break
+            else:
+                print(f"[cdn-bridge] skip non-mp3 src={c['source']} kind={kind} ct={ct}", flush=True)
     except Exception as e:
         print(f"[cdn-bridge] search error for {keyword}: {e}", flush=True)
 
@@ -224,6 +260,12 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
             kw = (data.get("keyword") or "").strip()
+            if kw.startswith("__diag__"):
+                t0 = time.time()
+                res = run_diagnostics(kw)
+                print(f"[cdn-bridge] DIAG completed in {round(time.time()-t0,2)}s", flush=True)
+                self._reply(res, 200)
+                return
             if not kw:
                 self._reply({"code": 400, "msg": "missing keyword", "data": None}, 400)
                 return
@@ -241,5 +283,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     bind = os.environ.get("BRIDGE_BIND", "127.0.0.1")
-    print(f"[cdn-bridge] listening on {bind}:{PORT}, GMD_BASE={GMD_BASE}", flush=True)
+    print(f"[cdn-bridge] listening on {bind}:{PORT}, GMD_BASE={GMD_BASE}, prio={PRIORITY_SOURCES}", flush=True)
     ThreadingHTTPServer((bind, PORT), Handler).serve_forever()
