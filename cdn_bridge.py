@@ -204,8 +204,30 @@ SOURCE_REFERER = {
 }
 
 
+def _read_bili_cookie():
+    for path in ("/app/data/gmdl/data/cookies.json", "/app/data/gmdl/data/settings.json"):
+        try:
+            d = json.load(open(path, encoding="utf-8"))
+            if isinstance(d, dict):
+                ck = d.get("bilibili") or d.get("BILIBILI")
+                if isinstance(ck, str) and ck.strip():
+                    return ck.strip()
+        except Exception:
+            pass
+    return os.environ.get("BILI_COOKIE", "").strip()
+
+
+BILI_443_HOSTS = [
+    "upos-sz-mirrorcos.bilivideo.com",
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorcosb.bilivideo.com",
+    "upos-hz-mirrorakam.akamaized.net",
+]
+
+
 def bili_stream_urls(card):
-    """直接调 B 站官方 playurl API，获取一条音频流的全部 CDN 备用地址（避免单节点 8082 海外超时）。"""
+    """调 B 站官方 playurl 拿全部 audio 流的 URL，展开为多 CDN 443 候选节点池（解决单节点海外封禁/8082超时）。"""
     ex = card.get("extra") or {}
     bvid = ex.get("bvid")
     cid = ex.get("cid")
@@ -214,40 +236,63 @@ def bili_stream_urls(card):
         cid = cid or str(card["id"]).split("|")[1]
     if not bvid or not cid:
         return []
-    pu = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16"
-    req = urllib.request.Request(pu, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"})
-    with urllib.request.urlopen(req, timeout=6) as r:
+    pu = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16&qn=80"
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", "Referer": "https://www.bilibili.com"}
+    ck = _read_bili_cookie()
+    if ck:
+        hdrs["Cookie"] = ck
+    req = urllib.request.Request(pu, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=8) as r:
         d = json.loads(r.read().decode("utf-8", "ignore"))
     audios = ((d.get("data") or {}).get("dash") or {}).get("audio") or []
     if not audios:
-        return []
-    # 选择码率适中的音频流（优先 id=30280 (192k) 或 30232 (128k)，没有再取第一个）
-    chosen = audios[0]
+        # 非 dash 回退 durl
+        durls = (d.get("data") or {}).get("durl") or []
+        urls = [x.get("url") for x in durls if x.get("url")]
+        return urls
+
+    upgc_paths = []
+    raw_urls = []
     for a in audios:
-        if a.get("id") in (30280, 30232):
-            chosen = a
-            break
-    urls = []
-    b0 = chosen.get("baseUrl") or chosen.get("base_url")
-    if b0:
-        urls.append(b0)
-    for u in (chosen.get("backupUrl") or chosen.get("backup_url") or []):
-        if u and u not in urls:
-            urls.append(u)
-
-    def prio(u):
-        try:
+        cand = []
+        b0 = a.get("baseUrl") or a.get("base_url")
+        if b0:
+            cand.append(b0)
+        for u in (a.get("backupUrl") or a.get("backup_url") or []):
+            if u:
+                cand.append(u)
+        for u in cand:
+            if u not in raw_urls:
+                raw_urls.append(u)
             p = urllib.parse.urlparse(u)
-            non_std_port = p.port is not None and p.port not in (80, 443)
-            return (1 if non_std_port else 0, 1 if "mcdn" in p.netloc else 0)
-        except Exception:
-            return (2, 2)
+            if "/upgcxcode/" in p.path:
+                pq = p.path + ("?" + p.query if p.query else "")
+                if pq not in upgc_paths:
+                    upgc_paths.append(pq)
 
-    return sorted(urls, key=prio)
+    # 生成候选池：优先「443 标准 bilivideo.com 主站域名 × path?query」，然后原 443 URL，最后非标端口原 URL
+    pool = []
+    # 先用原始里的 443 bilivideo 地址（签名最匹配）
+    for u in raw_urls:
+        p = urllib.parse.urlparse(u)
+        if p.scheme == "https" and (p.port is None or p.port == 443) and p.netloc.endswith("bilivideo.com"):
+            if u not in pool:
+                pool.append(u)
+    # 再补充同 path 的其他主站 443 域名（B站签名只签 path 不签 upos 主机名）
+    for pq in upgc_paths[:4]:
+        for h in BILI_443_HOSTS:
+            u = "https://" + h + pq
+            if u not in pool:
+                pool.append(u)
+    # 非标端口（如 mcdn 8082）放最后兜底
+    for u in raw_urls:
+        if u not in pool:
+            pool.append(u)
+    return pool
 
 
-def register_relay(urls, referer):
-    body = json.dumps({"urls": urls, "referer": referer}).encode("utf-8")
+def register_relay(urls, referer, cookie=""):
+    body = json.dumps({"urls": urls, "referer": referer, "cookie": cookie}).encode("utf-8")
     req = urllib.request.Request(REF_RELAY + "/register", data=body, method="POST", headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         d = json.loads(r.read().decode("utf-8"))
@@ -255,11 +300,10 @@ def register_relay(urls, referer):
 
 
 def relay_can_pull(local_url):
-    """通过中继实际拉取首 8KB 验证上游确实可拉（触发多 CDN 自动切换）。"""
     try:
-        with urllib.request.urlopen(local_url, timeout=16) as r:
-            chunk = r.read(8192)
-            if len(chunk) >= 1024 and not chunk.lstrip().startswith(b"<"):
+        with urllib.request.urlopen(local_url, timeout=30) as r:
+            chunk = r.read(16384)
+            if len(chunk) >= 2048 and not chunk.lstrip().startswith(b"<"):
                 return True
     except Exception:
         pass
@@ -267,71 +311,55 @@ def relay_can_pull(local_url):
 
 
 def resolve_topone(keyword, forced_sources=None, clean_kw=None):
-    cache_key = (forced_sources or ["auto"]) + [keyword]
-    cache_key = tuple(cache_key)
+    cache_key = ("bili_only", keyword)
     now = time.time()
     with _CACHE_LOCK:
         hit = _CACHE.get(cache_key)
-        if hit and now - hit[0] < CACHE_TTL:
-            return hit[1]
+        if hit and now - hit[0] < 900:
+            # 缓存的 relay token 仍有效则直接用
+            cached_payload = hit[1]
+            cu = ((cached_payload or {}).get("data") or {}).get("url")
+            if cu and relay_can_pull(cu):
+                return cached_payload
 
     qword = clean_kw or keyword
     result = None
     try:
-        use_srcs = forced_sources or PRIORITY_SOURCES
-        cards = search_cards(qword, use_srcs, timeout=12)
-        src_dist = {}
-        for c in cards:
-            src_dist[c["source"]] = src_dist.get(c["source"], 0) + 1
-        print(f"[cdn-bridge] raw cards={len(cards)} dist={src_dist} for kw={qword!r} srcs={use_srcs}", flush=True)
-        cards = [c for c in cards if c["source"] in SRC_ORDER and c["source"] != "bilibili"]
-        cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
-        # 按源轮询交错尝试，避免单一源占满重试名额
-        by_src = {}
-        for c in cards:
-            by_src.setdefault(c["source"], []).append(c)
-        ordered = []
-        max_len = max((len(v) for v in by_src.values()), default=0)
-        src_keys = list(PRIORITY_SOURCES)
-        for idx in range(max_len):
-            for sk in src_keys:
-                if sk in by_src and idx < len(by_src[sk]):
-                    if score_card(by_src[sk][idx], qword) >= 0:
-                        ordered.append(by_src[sk][idx])
+        cards = search_cards(qword, ["bilibili"], timeout=15)
+        print(f"[cdn-bridge] bilibili search got {len(cards)} cards for {qword!r}", flush=True)
+        cards.sort(key=lambda c: score_card(c, qword), reverse=True)
         tried = 0
-        for c in ordered:
-            if tried >= 12:
+        for c in cards:
+            if tried >= 6:
                 break
+            if score_card(c, qword) < 0:
+                continue
             tried += 1
-            src = c["source"]
             try:
-                ins = None
-                for _ in range(2):
-                    try:
-                        ins = inspect_url(c, timeout=5)
-                        if ins.get("valid"):
-                            break
-                    except Exception:
-                        pass
-                if not ins or not ins.get("valid") or ins.get("preview_only") or not ins.get("url"):
+                urls = bili_stream_urls(c)
+                if not urls:
+                    print(f"[cdn-bridge] bili urls empty for {c.get('name')}", flush=True)
                     continue
-                u = ins["url"]
-                result = {
-                    "title": c["name"],
-                    "artist": c["artist"],
-                    "album": c["album"] or None,
-                    "duration": c["duration"] or None,
-                    "cover_url": c["cover"] or None,
-                    # 返回原始上游 URL，由 MIoT 原生 resolveDirectPushUrl 分流（直推 / /proxy 代拉 / /proxy/transcode 转码）
-                    "url": u,
-                }
-                print(f"[cdn-bridge] selected src={src} name={c.get('name')} artist={c.get('artist')} -> {u[:90]}", flush=True)
-                break
+                local_url = register_relay(urls, "https://www.bilibili.com", _read_bili_cookie())
+                if relay_can_pull(local_url):
+                    result = {
+                        "title": c["name"],
+                        "artist": c["artist"],
+                        "album": c["album"] or None,
+                        "duration": c["duration"] or None,
+                        "cover_url": c["cover"] or None,
+                        # 无 .mp3 后缀 -> MIoT 自动走服务端 /proxy/transcode 转码为 MP3 给音箱
+                        "url": local_url,
+                    }
+                    print(f"[cdn-bridge] BILI HIT via relay name={c.get('name')} candidates={len(urls)} -> {local_url}", flush=True)
+                    break
+                else:
+                    print(f"[cdn-bridge] bili relay precheck failed for {c.get('name')}", flush=True)
             except Exception as e:
-                print(f"[cdn-bridge] candidate err src={src} err={str(e)[:120]}", flush=True)
+                print(f"[cdn-bridge] bili candidate err: {str(e)[:120]}", flush=True)
                 continue
     except Exception as e:
-        print(f"[cdn-bridge] search error for {keyword}: {e}", flush=True)
+        print(f"[cdn-bridge] bili search error for {keyword}: {e}", flush=True)
 
     payload = {"code": 0, "msg": "ok", "data": result} if result else {"code": 404, "msg": "not found", "data": None}
     with _CACHE_LOCK:

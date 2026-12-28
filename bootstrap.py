@@ -136,6 +136,9 @@ def ensure_tabs(tok, active_map):
 
 
 def configure_plugins(tok, public_url):
+    try:/n        s_wl, _ = http("/settings/proxy-private-allowlist", "PUT", token=tok, data={"allowlist": ["127.0.0.1", "localhost"]})
+        log(f"proxy-private-allowlist set: {s_wl}")
+    except Exception as e:/n        log(f"proxy-private-allowlist err: {e}")
     # 1. GoMusicDL 插件（网页端在线曲库浏览用）
     s, d = http("/jsplugin/go-music-dl/config", "POST", token=tok, data={
         "baseUrl": "http://127.0.0.1:18080",
@@ -249,6 +252,8 @@ def main():
             if acc_list:
                 _, cur = http("/jsplugin/miot/config", token=tok, timeout=15)
                 cdata = (cur or {}).get("data", {}) if isinstance(cur, dict) else {}
+                try:/n                    http("/settings/proxy-private-allowlist", "PUT", token=tok, data={"allowlist": ["127.0.0.1", "localhost"]}, timeout=10)
+                except Exception:/n                    pass
                 patch = {}
                 if not cdata.get("conversation_monitor_enabled"):
                     patch["conversation_monitor_enabled"] = True

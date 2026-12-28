@@ -22,10 +22,10 @@ _TASKS = {}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
-def register_task(urls, referer):
+def register_task(urls, referer, cookie=""):
     token = uuid.uuid4().hex[:20]
     with _LOCK:
-        _TASKS[token] = {"urls": urls, "referer": referer, "ts": time.time()}
+        _TASKS[token] = {"urls": list(urls), "referer": referer, "cookie": cookie, "ts": time.time()}
         # 简单清理超过 2 小时的旧任务
         if len(_TASKS) > 1000:
             cutoff = time.time() - 7200
@@ -56,7 +56,7 @@ class Handler(BaseHTTPRequestHandler):
             if not urls:
                 self._send_json({"error": "empty urls"}, 400)
                 return
-            local_url = register_task(urls, d.get("referer") or "")
+            local_url = register_task(urls, d.get("referer") or "", d.get("cookie") or "")
             self._send_json({"ok": True, "local_url": local_url})
         except Exception as e:
             self._send_json({"error": str(e)}, 500)
@@ -78,6 +78,8 @@ class Handler(BaseHTTPRequestHandler):
         headers_base = {"User-Agent": UA}
         if task.get("referer"):
             headers_base["Referer"] = task["referer"]
+        if task.get("cookie"):
+            headers_base["Cookie"] = task["cookie"]
 
         last_err = "unknown"
         # 按优先级依次尝试候选 CDN 地址
@@ -114,6 +116,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 finally:
                     resp.close()
+                # 可用节点置顶，下次请求优先命中
+                with _LOCK:
+                    if u in task["urls"]:
+                        task["urls"].remove(u)
+                        task["urls"].insert(0, u)
                 print(f"[relay] served token={token} from {urllib.parse.urlparse(u).netloc}", flush=True)
                 return
             except Exception as e:
