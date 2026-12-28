@@ -294,36 +294,34 @@ def resolve_topone(keyword, forced_sources=None, clean_kw=None):
                 continue
             tried += 1
             src = c["source"]
-            ref = SOURCE_REFERER.get(src, "")
-            try:
-                if src == "bilibili":
-                    urls = bili_stream_urls(c)
-                    if not urls:
-                        continue
-                else:
-                    ins = inspect_url(c, timeout=4)
-                    if not ins.get("valid") or ins.get("preview_only") or not ins.get("url"):
-                        continue
-                    urls = [ins["url"]]
-            except Exception as e:
-                print(f"[cdn-bridge] resolve candidate failed src={src} name={c.get('name')} err={str(e)[:150]}", flush=True)
+            if src == "bilibili":
                 continue
-
-            local_url = register_relay(urls, ref)
-            if relay_can_pull(local_url):
+            try:
+                ins = None
+                for _ in range(2):
+                    try:
+                        ins = inspect_url(c, timeout=5)
+                        if ins.get("valid"):
+                            break
+                    except Exception:
+                        pass
+                if not ins or not ins.get("valid") or ins.get("preview_only") or not ins.get("url"):
+                    continue
+                u = ins["url"]
                 result = {
                     "title": c["name"],
                     "artist": c["artist"],
                     "album": c["album"] or None,
                     "duration": c["duration"] or None,
                     "cover_url": c["cover"] or None,
-                    # 不带 .mp3 后缀的中继地址：触发 MIoT 服务端 /proxy/transcode 实时转 MP3 输出给音箱
-                    "url": local_url,
+                    # 返回原始上游 URL，由 MIoT 原生 resolveDirectPushUrl 分流（直推 / /proxy 代拉 / /proxy/transcode 转码）
+                    "url": u,
                 }
-                print(f"[cdn-bridge] selected via relay src={src} n_urls={len(urls)} -> {local_url}", flush=True)
+                print(f"[cdn-bridge] selected src={src} name={c.get('name')} artist={c.get('artist')} -> {u[:90]}", flush=True)
                 break
-            else:
-                print(f"[cdn-bridge] relay precheck failed src={src}", flush=True)
+            except Exception as e:
+                print(f"[cdn-bridge] candidate err src={src} err={str(e)[:120]}", flush=True)
+                continue
     except Exception as e:
         print(f"[cdn-bridge] search error for {keyword}: {e}", flush=True)
 
