@@ -298,6 +298,7 @@ def resolve_topone(keyword):
                         continue
                     urls = [ins["url"]]
             except Exception as e:
+                print(f"[cdn-bridge] resolve candidate failed src={src} name={c.get('name')} err={str(e)[:150]}", flush=True)
                 continue
 
             local_url = register_relay(urls, ref)
