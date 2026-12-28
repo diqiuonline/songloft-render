@@ -266,16 +266,24 @@ def relay_can_pull(local_url):
     return False
 
 
-def resolve_topone(keyword):
+def resolve_topone(keyword, forced_sources=None, clean_kw=None):
+    cache_key = (forced_sources or ["auto"]) + [keyword]
+    cache_key = tuple(cache_key)
     now = time.time()
     with _CACHE_LOCK:
-        hit = _CACHE.get(keyword)
+        hit = _CACHE.get(cache_key)
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
 
+    qword = clean_kw or keyword
     result = None
     try:
-        cards = search_cards(keyword, PRIORITY_SOURCES, timeout=12)
+        use_srcs = forced_sources or PRIORITY_SOURCES
+        cards = search_cards(qword, use_srcs, timeout=12)
+        src_dist = {}
+        for c in cards:
+            src_dist[c["source"]] = src_dist.get(c["source"], 0) + 1
+        print(f"[cdn-bridge] raw cards={len(cards)} dist={src_dist} for kw={qword!r} srcs={use_srcs}", flush=True)
         cards = [c for c in cards if c["source"] in SRC_ORDER]
         cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
         tried = 0
@@ -321,7 +329,7 @@ def resolve_topone(keyword):
 
     payload = {"code": 0, "msg": "ok", "data": result} if result else {"code": 404, "msg": "not found", "data": None}
     with _CACHE_LOCK:
-        _CACHE[keyword] = (now, payload)
+        _CACHE[cache_key] = (now, payload)
         if len(_CACHE) > 500:
             for k in list(_CACHE.keys())[:-200]:
                 _CACHE.pop(k, None)
@@ -358,11 +366,19 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"[cdn-bridge] DIAG completed in {round(time.time()-t0,2)}s", flush=True)
                 self._reply(res, 200)
                 return
+            forced = None
+            clean_kw = kw
+            low_kw = kw.lower()
+            for pre in ("b站 ", "b站", "bili:", "bilibili:"):
+                if low_kw.startswith(pre):
+                    forced = ["bilibili"]
+                    clean_kw = kw[len(pre):].strip()
+                    break
             if not kw:
                 self._reply({"code": 400, "msg": "missing keyword", "data": None}, 400)
                 return
             t0 = time.time()
-            res = resolve_topone(kw)
+            res = resolve_topone(kw, forced_sources=forced, clean_kw=clean_kw)
             dt = round(time.time() - t0, 2)
             print(f"[cdn-bridge] kw={kw!r} hit={bool(res.get('data'))} dt={dt}s", flush=True)
             self._reply(res, 200)
