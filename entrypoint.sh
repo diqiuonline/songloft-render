@@ -18,7 +18,8 @@ chmod -R 777 /app/data 2>/dev/null || true
 # 2. 启动 go-music-dl 后端（cwd 在 /app/data/gmdl，其 data/ 目录随之落在备份范围内）
 (cd /app/data/gmdl && exec /opt/music-dl/music-dl web --no-browser -p 18080 --base-path /music) &
 
-# 3. 启动 CDN 直链搜索桥
+# 3. 启动带头拉流中继 + CDN 搜索桥
+python3 /opt/songloft-hf/fetch_relay.py &
 GMD_BASE="http://127.0.0.1:18080/music" BRIDGE_PORT=18099 python3 /opt/songloft-hf/cdn_bridge.py &
 
 # 4. 启动自动安装/配置插件脚本（幂等 + 登录后自动开对话监听巡检）

@@ -192,6 +192,80 @@ def run_diagnostics(keyword):
     return {"code": 0, "msg": "diag", "data": report}
 
 
+REF_RELAY = "http://127.0.0.1:18098"
+SOURCE_REFERER = {
+    "bilibili": "https://www.bilibili.com",
+    "qq": "https://y.qq.com/",
+    "kugou": "https://www.kugou.com/",
+    "netease": "https://music.163.com/",
+    "kuwo": "https://www.kuwo.cn/",
+    "migu": "https://music.migu.cn/",
+    "qianqian": "https://music.taihe.com/",
+}
+
+
+def bili_stream_urls(card):
+    """直接调 B 站官方 playurl API，获取一条音频流的全部 CDN 备用地址（避免单节点 8082 海外超时）。"""
+    ex = card.get("extra") or {}
+    bvid = ex.get("bvid")
+    cid = ex.get("cid")
+    if (not bvid or not cid) and "|" in str(card.get("id", "")):
+        bvid = bvid or str(card["id"]).split("|")[0]
+        cid = cid or str(card["id"]).split("|")[1]
+    if not bvid or not cid:
+        return []
+    pu = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16"
+    req = urllib.request.Request(pu, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        d = json.loads(r.read().decode("utf-8", "ignore"))
+    audios = ((d.get("data") or {}).get("dash") or {}).get("audio") or []
+    if not audios:
+        return []
+    # 选择码率适中的音频流（优先 id=30280 (192k) 或 30232 (128k)，没有再取第一个）
+    chosen = audios[0]
+    for a in audios:
+        if a.get("id") in (30280, 30232):
+            chosen = a
+            break
+    urls = []
+    b0 = chosen.get("baseUrl") or chosen.get("base_url")
+    if b0:
+        urls.append(b0)
+    for u in (chosen.get("backupUrl") or chosen.get("backup_url") or []):
+        if u and u not in urls:
+            urls.append(u)
+
+    def prio(u):
+        try:
+            p = urllib.parse.urlparse(u)
+            non_std_port = p.port is not None and p.port not in (80, 443)
+            return (1 if non_std_port else 0, 1 if "mcdn" in p.netloc else 0)
+        except Exception:
+            return (2, 2)
+
+    return sorted(urls, key=prio)
+
+
+def register_relay(urls, referer):
+    body = json.dumps({"urls": urls, "referer": referer}).encode("utf-8")
+    req = urllib.request.Request(REF_RELAY + "/register", data=body, method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        d = json.loads(r.read().decode("utf-8"))
+    return d.get("local_url")
+
+
+def relay_can_pull(local_url):
+    """通过中继实际拉取首 8KB 验证上游确实可拉（触发多 CDN 自动切换）。"""
+    try:
+        with urllib.request.urlopen(local_url, timeout=16) as r:
+            chunk = r.read(8192)
+            if len(chunk) >= 1024 and not chunk.lstrip().startswith(b"<"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def resolve_topone(keyword):
     now = time.time()
     with _CACHE_LOCK:
@@ -206,35 +280,41 @@ def resolve_topone(keyword):
         cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
         tried = 0
         for c in cards:
-            if tried >= 10:
+            if tried >= 8:
                 break
             if score_card(c, keyword) < 0:
                 continue
             tried += 1
+            src = c["source"]
+            ref = SOURCE_REFERER.get(src, "")
             try:
-                ins = inspect_url(c, timeout=4)
-            except Exception:
+                if src == "bilibili":
+                    urls = bili_stream_urls(c)
+                    if not urls:
+                        continue
+                else:
+                    ins = inspect_url(c, timeout=4)
+                    if not ins.get("valid") or ins.get("preview_only") or not ins.get("url"):
+                        continue
+                    urls = [ins["url"]]
+            except Exception as e:
                 continue
-            if not ins.get("valid") or ins.get("preview_only"):
-                continue
-            u = ins.get("url")
-            if not u or not u.startswith(("http://", "https://")):
-                continue
-            kind, ct, dt = probe_audio(u, timeout=4)
-            # bridge 只确认链接能拉到非 HTML 流，具体直推/代理/转码交由 MIoT 自带的 resolveDirectPushUrl 处理
-            if kind is not None:
+
+            local_url = register_relay(urls, ref)
+            if relay_can_pull(local_url):
                 result = {
                     "title": c["name"],
                     "artist": c["artist"],
                     "album": c["album"] or None,
                     "duration": c["duration"] or None,
                     "cover_url": c["cover"] or None,
-                    "url": u,
+                    # 不带 .mp3 后缀的中继地址：触发 MIoT 服务端 /proxy/transcode 实时转 MP3 输出给音箱
+                    "url": local_url,
                 }
-                print(f"[cdn-bridge] selected src={c['source']} kind={kind} ct={ct} pull={dt}s", flush=True)
+                print(f"[cdn-bridge] selected via relay src={src} n_urls={len(urls)} -> {local_url}", flush=True)
                 break
             else:
-                print(f"[cdn-bridge] skip non-mp3 src={c['source']} kind={kind} ct={ct}", flush=True)
+                print(f"[cdn-bridge] relay precheck failed src={src}", flush=True)
     except Exception as e:
         print(f"[cdn-bridge] search error for {keyword}: {e}", flush=True)
 
