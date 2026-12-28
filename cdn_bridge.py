@@ -191,18 +191,18 @@ def resolve_topone(keyword):
 
     result = None
     try:
-        cards = search_cards(keyword, PRIORITY_SOURCES, timeout=20)
+        cards = search_cards(keyword, PRIORITY_SOURCES, timeout=12)
         cards = [c for c in cards if c["source"] in SRC_ORDER]
         cards.sort(key=lambda c: score_card(c, keyword), reverse=True)
         tried = 0
         for c in cards:
-            if tried >= 6:
+            if tried >= 10:
                 break
             if score_card(c, keyword) < 0:
                 continue
             tried += 1
             try:
-                ins = inspect_url(c, timeout=7)
+                ins = inspect_url(c, timeout=4)
             except Exception:
                 continue
             if not ins.get("valid") or ins.get("preview_only"):
@@ -210,7 +210,7 @@ def resolve_topone(keyword):
             u = ins.get("url")
             if not u or not u.startswith(("http://", "https://")):
                 continue
-            kind, ct, dt = probe_audio(u, timeout=5)
+            kind, ct, dt = probe_audio(u, timeout=3)
             if kind == "mp3":
                 result = {
                     "title": c["name"],
