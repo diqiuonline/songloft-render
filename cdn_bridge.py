@@ -75,33 +75,43 @@ def score_card(card, keyword):
     parts = [_norm(p) for p in re.split(r"[\s,，\-]+", keyword) if len(_norm(p)) >= 1]
     name_n = _norm(card["name"])
     artist_n = _norm(card["artist"])
+    combined = name_n + artist_n
 
     score = 0
+    # 歌手匹配：音乐平台看 artist 字段；B站标题型源歌手常在标题(name)里
+    for p in parts:
+        if len(p) >= 2:
+            if artist_n and p in artist_n:
+                score += 120
+            elif p in name_n:
+                # 命中在标题里的歌手/关键词
+                score += 60
     if artist_n and artist_n in kw_norm:
-        score += 100
+        score += 80
+
+    # 歌名匹配
     matched_name_part = False
     for p in parts:
         if not p:
             continue
-        if name_n == p:
-            score = max(score, 100) + 80
+        if name_n == p or ("《" + p + "》") in card["name"]:
+            score += 70
             matched_name_part = True
         elif len(p) >= 2 and p in name_n:
-            score = max(score, 50) + 60
-            matched_name_part = True
-    if not matched_name_part:
-        if len(kw_norm) >= 2 and kw_norm in name_n:
             score += 50
             matched_name_part = True
-        else:
-            score -= 40
+    if not matched_name_part and kw_norm in combined:
+        score += 30
+        matched_name_part = True
+    if not matched_name_part:
+        score -= 40
 
     score += (10 - SRC_ORDER.get(card["source"], 9))
 
     low_name = card["name"].lower()
     for bad in ("live", "伴奏", "翻唱", "dj版", "加速", "降调", "铃声"):
         if bad in low_name:
-            score -= 20
+            score -= 15
     if card["duration"] and card["duration"] < 120:
         score -= 60
     return score
